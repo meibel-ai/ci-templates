@@ -149,6 +149,43 @@ jobs:
               return;
             }
 
+            // Fetch the PR's files once — both exemptions below need them.
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+
+            // Pipeline-change exemption (fw-2026-12-01-c09b4c50): a PR whose
+            // ENTIRE diff is workflow files (.github/workflows/**) changes
+            // the promotion pipeline itself. The promote workflow deliberately
+            // cannot trigger on its own file (the self-trigger safety
+            // property), and a pipeline change is live the moment it merges —
+            // GitHub reads the workflow from main on the next qualifying
+            // push. No promote run is owed, no service tag needs to move,
+            // and the marker-PR remediation is wrong for this class.
+            const allWorkflowFiles = files.length > 0 && files.every(
+              (f) => f.filename.startsWith(".github/workflows/"));
+            if (allWorkflowFiles) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: pr.number,
+                body: [
+                  `> **Prod intent reconciliation PASSED (pipeline change).**`,
+                  ``,
+                  `No \`${promoteFile}\` run is owed for merge commit \`${mergeSha}\`: this PR's entire diff is workflow files (\`.github/workflows/**\`) — the promote workflow deliberately does not trigger on its own file, and a pipeline change is live the moment it merges (the next qualifying push uses it). There is no service tag to move and nothing for ArgoCD to sync.`,
+                  ``,
+                  `<sub>Emitted by the shared prod-intent-reconciliation workflow (ci-templates).</sub>`,
+                ].join("\n"),
+              });
+              core.info(
+                `Reconciliation clean (pipeline change): all ${files.length} file(s) in .github/workflows/** — live on merge, no ${promoteFile} run owed for ${mergeSha}.`
+              );
+              return;
+            }
+
             // Deployed-on-merge exemption: some prod deploys happen on merge
             // itself (root-app ApplicationSets, HEAD-tracked platform
             // workloads) — no promote-workflow run is owed for those.
@@ -178,12 +215,6 @@ jobs:
                 return new RegExp("^" + re + "$");
               };
               const patterns = exemptPatterns.map(globToRegExp);
-              const files = await github.paginate(github.rest.pulls.listFiles, {
-                owner,
-                repo,
-                pull_number: pr.number,
-                per_page: 100,
-              });
               const exemptMatch = files
                 .map((f) => f.filename)
                 .find((name) => patterns.some((re) => re.test(name)));
